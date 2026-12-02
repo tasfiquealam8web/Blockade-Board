@@ -223,7 +223,12 @@ app.get('/api/rooms', (req, res) => {
 /* ---------- Leaderboard ----------
    Permanent storage = Supabase table public.leaderboard (see leaderboard.sql), written with the service key.
    Render's free disk is wiped on every restart / redeploy / spin-down, so the JSON file is only a fallback
-   (used when SUPABASE_SERVICE_KEY is not set, or Supabase is briefly unreachable). */
+   (used when SUPABASE_SERVICE_KEY is not set, or Supabase is briefly unreachable).
+
+   POINTS NEVER GO DOWN HERE: a player can earn points on several devices (phone + PC). Each device only knows its
+   own local total, so a device with a lower number used to overwrite the higher one ("160 -> 18" bug).
+   The server now always keeps the HIGHEST value it has seen for that player (leaderboard row, old guest row,
+   profiles.points and the fallback copy) and returns it to the client as `points`. */
 const LB_FILE = path.join(DATA_DIR, 'leaderboard.json');
 let LB = {}; // key -> {n,p,gid,uid,t}   (fallback store)
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); LB = JSON.parse(fs.readFileSync(LB_FILE, 'utf8')); } catch (e) { LB = {}; }
@@ -263,16 +268,51 @@ const limited = ip => {
   return ++h[0] > 30;
 };
 
+/* highest points already stored for this player (throws if Supabase cannot be read, so we never overwrite blindly) */
+async function storedBest(key, gid, userId, verified) {
+  let best = 0;
+  const num = v => Math.max(0, Math.round(+v) || 0);
+  const lbRow = async k => {
+    const rows = await (await sbRest('GET', 'leaderboard?select=points&key=eq.' + enc(k) + '&limit=1')).json();
+    return rows.length ? num(rows[0].points) : 0;
+  };
+  best = Math.max(best, await lbRow(key));
+  if (verified) {
+    best = Math.max(best, await lbRow('g:' + gid));   /* the old guest entry of this device */
+    try {
+      const pr = await (await sbRest('GET', 'profiles?select=points&id=eq.' + userId + '&limit=1')).json();
+      if (pr.length) best = Math.max(best, num(pr[0].points));
+    } catch (e) { /* profiles.points column may not exist: ignore */ }
+  }
+  return best;
+}
+
 app.post('/api/leaderboard', async (req, res) => {
   if (limited(req.ip)) return res.status(429).json({ ok: false });
   const b = req.body || {};
   const gid = clean(b.id, 24);
   const name = clean(b.name, 14);
-  const points = Math.max(0, Math.min(1000000, Math.round(+b.points) || 0));
+  let points = Math.max(0, Math.min(1000000, Math.round(+b.points) || 0));
   if (!gid || !name) return res.status(400).json({ ok: false });
   const userId = clean(b.userId, 64);
   const verified = UUID_RE.test(userId) && await verifyUser(userId, String(b.token || ''));
   const key = verified ? 'u:' + userId : 'g:' + gid;
+
+  /* never lower the score: take the best of what this device sent and everything already stored */
+  const fb = LB[key];
+  if (fb && fb.p > points) points = fb.p;
+  if (verified && LB['g:' + gid] && LB['g:' + gid].p > points) points = LB['g:' + gid].p;
+
+  if (useDB) {
+    try {
+      const stored = await storedBest(key, gid, userId, verified);
+      if (stored > points) points = stored;
+    } catch (e) {
+      /* cannot read the stored value right now: do NOT write (it could lower the score). The client retries. */
+      console.warn('[leaderboard read-before-write]', e.message);
+      return res.status(503).json({ ok: false, retry: true });
+    }
+  }
 
   /* fallback copy (always kept, cheap) */
   if (verified) delete LB['g:' + gid]; // upgrade a guest entry to the account
@@ -291,7 +331,7 @@ app.post('/api/leaderboard', async (req, res) => {
       lbCacheT = 0; // next GET reloads
     } catch (e) { console.warn('[leaderboard save]', e.message); }
   }
-  res.json({ ok: true });
+  res.json({ ok: true, points });
 });
 
 let lbCache = null, lbCacheT = 0;
@@ -322,7 +362,12 @@ app.get('/api/leaderboard', async (req, res) => {
       let rank = top.findIndex(x => x.me) + 1;
       if (!rank) rank = (await dbRank(id, uid)) || (await dbCount()) + 1;
       return res.json({ top, rank });
-    } catch (e) { console.warn('[leaderboard read]', e.message); /* fall through to the fallback copy */ }
+    } catch (e) {
+      console.warn('[leaderboard read]', e.message);
+      /* Supabase is configured but unreachable: do NOT serve the temporary file copy (it is a different,
+         older list, which made the board flip between two versions). Let the client keep what it shows and retry. */
+      return res.status(503).json({ top: [], rank: 0, error: 'db-unavailable' });
+    }
   }
   const all = Object.values(LB).sort((a, b) => b.p - a.p || a.t - b.t);
   const top = all.slice(0, 100).map(x => ({ n: x.n, p: x.p, me: (!!id && x.gid === id) || (!!uid && x.uid === uid) }));
