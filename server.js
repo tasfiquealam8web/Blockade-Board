@@ -227,8 +227,12 @@ app.get('/api/rooms', (req, res) => {
 
    POINTS NEVER GO DOWN HERE: a player can earn points on several devices (phone + PC). Each device only knows its
    own local total, so a device with a lower number used to overwrite the higher one ("160 -> 18" bug).
-   The server now always keeps the HIGHEST value it has seen for that player (leaderboard row, old guest row,
-   profiles.points and the fallback copy) and returns it to the client as `points`. */
+   The server now always keeps the HIGHEST value it has seen for that player and returns it to the client as `points`.
+
+   ACCOUNT vs GUEST (kept completely separate):
+   - Signed-in player  -> row key 'u:<userId>' (+ profiles.points). Points live on the ACCOUNT, same on phone and PC.
+   - Guest             -> row key 'g:<deviceId>'. Lives only for that browser, but its row STAYS on the leaderboard
+                          forever: signing in on that browser never deletes or merges the guest row. */
 const LB_FILE = path.join(DATA_DIR, 'leaderboard.json');
 let LB = {}; // key -> {n,p,gid,uid,t}   (fallback store)
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); LB = JSON.parse(fs.readFileSync(LB_FILE, 'utf8')); } catch (e) { LB = {}; }
@@ -278,7 +282,6 @@ async function storedBest(key, gid, userId, verified) {
   };
   best = Math.max(best, await lbRow(key));
   if (verified) {
-    best = Math.max(best, await lbRow('g:' + gid));   /* the old guest entry of this device */
     try {
       const pr = await (await sbRest('GET', 'profiles?select=points&id=eq.' + userId + '&limit=1')).json();
       if (pr.length) best = Math.max(best, num(pr[0].points));
@@ -301,7 +304,6 @@ app.post('/api/leaderboard', async (req, res) => {
   /* never lower the score: take the best of what this device sent and everything already stored */
   const fb = LB[key];
   if (fb && fb.p > points) points = fb.p;
-  if (verified && LB['g:' + gid] && LB['g:' + gid].p > points) points = LB['g:' + gid].p;
 
   if (useDB) {
     try {
@@ -314,8 +316,7 @@ app.post('/api/leaderboard', async (req, res) => {
     }
   }
 
-  /* fallback copy (always kept, cheap) */
-  if (verified) delete LB['g:' + gid]; // upgrade a guest entry to the account
+  /* fallback copy (always kept, cheap). A guest row is never removed when the same browser signs in. */
   LB[key] = { n: name, p: points, gid, uid: verified ? userId : null, t: Date.now() };
   saveLB();
 
@@ -324,7 +325,6 @@ app.post('/api/leaderboard', async (req, res) => {
       await sbRest('POST', 'leaderboard?on_conflict=key', { key, name, points, gid, uid: verified ? userId : null, updated_at: new Date().toISOString() },
         { Prefer: 'resolution=merge-duplicates,return=minimal' });
       if (verified) {
-        await sbRest('DELETE', 'leaderboard?key=eq.' + enc('g:' + gid), null, { Prefer: 'return=minimal' }).catch(() => {});
         /* so the client's acctSync() can restore the points on any device after sign-in */
         await sbRest('PATCH', 'profiles?id=eq.' + userId, { points }, { Prefer: 'return=minimal' }).catch(e => console.warn('[profiles.points]', e.message));
       }
@@ -352,13 +352,16 @@ async function dbRank(id, uid) {
   return total + 1;
 }
 
+/* signed-in -> "me" is the account row only; guest -> "me" is this browser's guest row only */
+const isMe = (x, id, uid) => (uid && UUID_RE.test(uid)) ? (!!x.uid && x.uid === uid) : (!!id && x.gid === id && !x.uid);
+
 app.get('/api/leaderboard', async (req, res) => {
   const id = clean(req.query.id, 24);
   const uid = clean(req.query.userId, 64);
   if (useDB) {
     try {
       const rows = await dbTop();
-      const top = rows.map(x => ({ n: x.name, p: x.points, me: (!!id && x.gid === id) || (!!uid && x.uid === uid) }));
+      const top = rows.map(x => ({ n: x.name, p: x.points, me: isMe(x, id, uid) }));
       let rank = top.findIndex(x => x.me) + 1;
       if (!rank) rank = (await dbRank(id, uid)) || (await dbCount()) + 1;
       return res.json({ top, rank });
@@ -370,8 +373,8 @@ app.get('/api/leaderboard', async (req, res) => {
     }
   }
   const all = Object.values(LB).sort((a, b) => b.p - a.p || a.t - b.t);
-  const top = all.slice(0, 100).map(x => ({ n: x.n, p: x.p, me: (!!id && x.gid === id) || (!!uid && x.uid === uid) }));
-  const idx = all.findIndex(x => (!!id && x.gid === id) || (!!uid && x.uid === uid));
+  const top = all.slice(0, 100).map(x => ({ n: x.n, p: x.p, me: isMe(x, id, uid) }));
+  const idx = all.findIndex(x => isMe(x, id, uid));
   res.json({ top, rank: idx >= 0 ? idx + 1 : all.length + 1 });
 });
 async function dbCount() {
