@@ -221,24 +221,48 @@ module.exports = function initAdmin(ctx) {
 
   /* ---------- Growth & per-user stats (Dev Panel > Growth & Users) ----------
      One record per device id (d.did). Saved permanently in Supabase table public.bb_users (see growth.sql)
-     when SUPABASE_SERVICE_KEY is set, otherwise in DATA_DIR/users.json (temporary on Render free). */
+     when SUPABASE_SERVICE_KEY is set, otherwise in DATA_DIR/users.json (temporary on Render free = wiped on restart!).
+     Every record keeps a PER-DAY history (dd) and the last games (gl) so "today / this week / all time",
+     who played which mode and when, installs per day etc. are all permanent and exact.
+     Days follow Bangladesh time (UTC+6). Change with env TZ_OFFSET_H. */
   const U = new Map();            // device id -> record
   const dirtyU = new Set();
-  const dayOf = t => new Date(t).toISOString().slice(0, 10);
+  const TZ_H = Number.isFinite(+process.env.TZ_OFFSET_H) && process.env.TZ_OFFSET_H !== '' ? +process.env.TZ_OFFSET_H : 6;
+  const DAY = 864e5, KEEP_DAYS = 400, KEEP_GAMES = 60;
+  const lt = t => new Date(t + TZ_H * 3600000);                 // shifted date: use getUTC* on it = local time
+  const dayOf = t => lt(t).toISOString().slice(0, 10);
+  const hourOf = t => lt(t).getUTCHours();
   const U_FILE = path.join(DATA_DIR, 'users.json');
-  const newU = id => ({ id, uid: '', n: '', c: '', pl: '', first: now(), last: 0, days: [], visits: 0, sec: 0, appSec: 0, app: 0, inst: 0, instAt: 0, ic: 0, games: 0, modes: {}, adC: 0, adD: 0, logins: 0, signup: 0, lastLogin: 0 });
+  const newU = id => ({ id, uid: '', n: '', c: '', pl: '', first: now(), last: 0, days: [], visits: 0, sec: 0, appSec: 0, app: 0, inst: 0, instAt: 0, ic: 0, games: 0, modes: {}, adC: 0, adD: 0, logins: 0, signup: 0, lastLogin: 0,
+    dd: {}, gl: [], hs: new Array(24).fill(0), hg: new Array(24).fill(0), firstGame: 0, lastGame: 0 });
+  const fixU = u => { u.dd = u.dd || {}; u.gl = u.gl || []; if (!Array.isArray(u.hs) || u.hs.length !== 24) u.hs = new Array(24).fill(0); if (!Array.isArray(u.hg) || u.hg.length !== 24) u.hg = new Array(24).fill(0); u.modes = u.modes || {}; u.days = u.days || []; return u; };
   const uOf = id => { let u = U.get(id); if (!u) { u = newU(id); U.set(id, u); } return u; };
   const didOf = d => clean(d && d.did, 40);
+  /* today's slot of a device record */
+  function dayRec(u, t) {
+    const k = dayOf(t || now());
+    let r = u.dd[k];
+    if (!r) {
+      r = u.dd[k] = { sec: 0, games: 0, visits: 0, modes: {} };
+      const ks = Object.keys(u.dd).sort();
+      while (ks.length > KEEP_DAYS) delete u.dd[ks.shift()];
+    }
+    return r;
+  }
   function stamp(u) {
     const t = now(), dd = dayOf(t);
-    if (!u.last || t - u.last > 30 * 60000) u.visits++;
-    if (u.days[u.days.length - 1] !== dd) { u.days.push(dd); if (u.days.length > 90) u.days.shift(); }
+    if (!u.last || t - u.last > 30 * 60000) { u.visits++; dayRec(u, t).visits++; }
+    if (u.days[u.days.length - 1] !== dd) { if (!u.days.includes(dd)) u.days.push(dd); if (u.days.length > KEEP_DAYS) u.days.shift(); }
   }
   function touch(d) {
     const id = didOf(d); if (!id) return;
     const u = uOf(id), t = now(), dt = u.last ? t - u.last : 0;
     stamp(u);
-    if (u.last && dt > 0 && dt <= 45000) { u.sec += Math.round(dt / 1000); if (d.app) u.appSec += Math.round(dt / 1000); }
+    if (u.last && dt > 0 && dt <= 45000) {
+      const s = Math.round(dt / 1000);
+      u.sec += s; dayRec(u, t).sec += s; u.hs[hourOf(t)] += s;
+      if (d.app) u.appSec += s;
+    }
     u.last = t;
     if (/^[0-9a-f-]{36}$/i.test(String(d.uid || ''))) u.uid = String(d.uid);
     if (d.n) u.n = clean(d.n, 24);
@@ -268,78 +292,182 @@ module.exports = function initAdmin(ctx) {
     else if (ev === 'ad_done') u.adD++;
     else if (ev === 'signup') u.signup = u.signup || t;
     else if (ev === 'login') { u.logins++; u.lastLogin = t; }
-    else if (ev === 'game') { u.games++; const m = clean(d.m, 10) || 'other'; u.modes[m] = (u.modes[m] || 0) + 1; }
+    else if (ev === 'game') {
+      /* mode key: online modes keep their name (classic, fog ...), vs computer = "bot:<mode>", puzzles = "puzzle" */
+      let m = clean(d.m, 12).toLowerCase() || 'other';
+      const w = String(d.w || '');
+      if (w === 'puzzle' || m === 'puzzle') m = 'puzzle'; else if (w === 'bot' || m === 'bot') m = (m === 'bot' ? 'bot' : 'bot:' + m);
+      u.games++; u.modes[m] = (u.modes[m] || 0) + 1;
+      const r = dayRec(u, t); r.games++; r.modes[m] = (r.modes[m] || 0) + 1;
+      u.hg[hourOf(t)]++;
+      if (!u.firstGame) u.firstGame = t; u.lastGame = t;
+      u.gl.push({ t, m }); if (u.gl.length > KEEP_GAMES) u.gl.shift();
+    }
     dirtyU.add(id);
     res.status(204).end();
   });
 
+  /* load = MERGE with what already arrived while the load was running, so nothing is lost or doubled */
+  function mergeInto(live, old) {
+    const add = ['visits', 'sec', 'appSec', 'ic', 'games', 'adC', 'adD', 'logins'];
+    add.forEach(k => { live[k] = (live[k] || 0) + (old[k] || 0); });
+    live.first = Math.min(live.first || Infinity, old.first || Infinity);
+    live.last = Math.max(live.last || 0, old.last || 0);
+    ['inst', 'app'].forEach(k => { live[k] = live[k] || old[k] || 0; });
+    live.instAt = live.instAt && old.instAt ? Math.min(live.instAt, old.instAt) : (live.instAt || old.instAt || 0);
+    live.signup = live.signup && old.signup ? Math.min(live.signup, old.signup) : (live.signup || old.signup || 0);
+    live.lastLogin = Math.max(live.lastLogin || 0, old.lastLogin || 0);
+    live.uid = live.uid || old.uid || ''; live.n = live.n || old.n || ''; live.c = live.c || old.c || '';
+    Object.keys(old.modes || {}).forEach(m => { live.modes[m] = (live.modes[m] || 0) + old.modes[m]; });
+    Object.keys(old.dd || {}).forEach(k => {
+      const a = live.dd[k] || (live.dd[k] = { sec: 0, games: 0, visits: 0, modes: {} }), b = old.dd[k];
+      a.sec += b.sec || 0; a.games += b.games || 0; a.visits += b.visits || 0;
+      Object.keys(b.modes || {}).forEach(m => { a.modes[m] = (a.modes[m] || 0) + b.modes[m]; });
+    });
+    (old.days || []).forEach(k => { if (!live.days.includes(k)) live.days.push(k); }); live.days.sort();
+    for (let i = 0; i < 24; i++) { live.hs[i] += (old.hs && old.hs[i]) || 0; live.hg[i] += (old.hg && old.hg[i]) || 0; }
+    live.gl = (old.gl || []).concat(live.gl).sort((a, b) => a.t - b.t).slice(-KEEP_GAMES);
+    live.firstGame = live.firstGame && old.firstGame ? Math.min(live.firstGame, old.firstGame) : (live.firstGame || old.firstGame || 0);
+    live.lastGame = Math.max(live.lastGame || 0, old.lastGame || 0);
+  }
+  function takeRow(id, data) {
+    const old = fixU(Object.assign(newU(id), data));
+    const cur = U.get(id);
+    if (cur) { mergeInto(fixU(cur), old); dirtyU.add(id); } else U.set(id, old);
+  }
   async function loadU() {
     try {
       if (SBS.ok) {
         const rows = await (await SBS.rest('GET', 'bb_users?select=id,data&order=updated_at.desc&limit=20000')).json();
-        rows.forEach(r => { if (r && r.id && r.data && !U.has(r.id)) U.set(r.id, Object.assign(newU(r.id), r.data)); });
+        rows.forEach(r => { if (r && r.id && r.data) takeRow(r.id, r.data); });
       } else {
         const j = JSON.parse(fs.readFileSync(U_FILE, 'utf8'));
-        Object.keys(j).forEach(k => { if (!U.has(k)) U.set(k, Object.assign(newU(k), j[k])); });
+        Object.keys(j).forEach(k => takeRow(k, j[k]));
       }
-      console.log('[growth] loaded ' + U.size + ' users (' + (SBS.ok ? 'supabase' : 'file') + ')');
+      console.log('[growth] loaded ' + U.size + ' users (' + (SBS.ok ? 'supabase' : 'file - TEMPORARY, set SUPABASE_SERVICE_KEY') + ')');
     } catch (e) { console.warn('[growth] load failed:', e && e.message, SBS.ok ? '(did you run growth.sql in Supabase?)' : ''); }
   }
+  let saving = false;
   async function saveU() {
-    if (!dirtyU.size) return;
-    const ids = Array.from(dirtyU).slice(0, 300); ids.forEach(i => dirtyU.delete(i));
+    if (saving || !dirtyU.size) return;
+    saving = true;
     try {
-      if (SBS.ok) {
-        await SBS.rest('POST', 'bb_users?on_conflict=id', ids.map(i => ({ id: i, data: U.get(i), updated_at: new Date().toISOString() })), { Prefer: 'resolution=merge-duplicates,return=minimal' });
-      } else {
-        const o = {}; U.forEach((v, k) => { o[k] = v; });
-        fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFile(U_FILE, JSON.stringify(o), () => {});
+      while (dirtyU.size) {
+        const ids = Array.from(dirtyU).slice(0, 300); ids.forEach(i => dirtyU.delete(i));
+        try {
+          if (SBS.ok) {
+            const r = await SBS.rest('POST', 'bb_users?on_conflict=id', ids.map(i => ({ id: i, data: U.get(i), updated_at: new Date().toISOString() })), { Prefer: 'resolution=merge-duplicates,return=minimal' });
+            if (r && r.ok === false) throw new Error('HTTP ' + r.status);
+          } else {
+            const o = {}; U.forEach((v, k) => { o[k] = v; });
+            fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(U_FILE, JSON.stringify(o)); dirtyU.clear();
+          }
+        } catch (e) { ids.forEach(i => dirtyU.add(i)); console.warn('[growth] save failed:', e && e.message); break; }
       }
-    } catch (e) { ids.forEach(i => dirtyU.add(i)); console.warn('[growth] save failed:', e && e.message); }
+    } finally { saving = false; }
   }
   loadU();
-  setInterval(saveU, 60000).unref();
-  process.on('SIGTERM', () => { saveU().finally(() => {}); });
+  setInterval(saveU, 15000).unref();
+  process.on('SIGTERM', async () => { try { await saveU(); } catch (e) {} });
 
   /* merge device records of the same account into one person */
   function people() {
     const m = new Map();
     U.forEach(u => {
+      fixU(u);
       const k = u.uid ? 'u:' + u.uid : 'd:' + u.id;
       let p = m.get(k);
-      if (!p) { p = { id: k, uid: u.uid || '', n: u.n || '', c: u.c || '', pl: u.pl, first: u.first, last: u.last, days: new Set(), visits: 0, sec: 0, appSec: 0, inst: 0, instAt: 0, ic: 0, games: 0, modes: {}, adC: 0, adD: 0, logins: 0, signup: 0, lastLogin: 0, devices: 0 }; m.set(k, p); }
+      if (!p) { p = { id: k, uid: u.uid || '', n: u.n || '', c: u.c || '', pl: u.pl, first: u.first, last: u.last, days: new Set(), visits: 0, sec: 0, appSec: 0, inst: 0, instAt: 0, ic: 0, games: 0, modes: {}, adC: 0, adD: 0, logins: 0, signup: 0, lastLogin: 0, devices: 0, dd: {}, gl: [], hs: new Array(24).fill(0), hg: new Array(24).fill(0), firstGame: 0, lastGame: 0 }; m.set(k, p); }
       p.devices++; p.first = Math.min(p.first, u.first || p.first); p.last = Math.max(p.last, u.last || 0);
       if (u.n) p.n = u.n; if (u.c) p.c = u.c;
-      (u.days || []).forEach(x => p.days.add(x));
+      u.days.forEach(x => p.days.add(x));
       p.visits += u.visits; p.sec += u.sec; p.appSec += u.appSec; p.ic += u.ic; p.games += u.games; p.adC += u.adC; p.adD += u.adD; p.logins += u.logins;
       if (u.inst) { p.inst = 1; p.instAt = p.instAt ? Math.min(p.instAt, u.instAt || p.instAt) : u.instAt; }
       if (u.signup) p.signup = p.signup ? Math.min(p.signup, u.signup) : u.signup;
       p.lastLogin = Math.max(p.lastLogin, u.lastLogin);
-      Object.keys(u.modes || {}).forEach(k2 => { p.modes[k2] = (p.modes[k2] || 0) + u.modes[k2]; });
+      Object.keys(u.modes).forEach(k2 => { p.modes[k2] = (p.modes[k2] || 0) + u.modes[k2]; });
+      Object.keys(u.dd).forEach(k2 => {
+        const s = u.dd[k2], r = p.dd[k2] || (p.dd[k2] = { sec: 0, games: 0, visits: 0, modes: {} });
+        r.sec += s.sec || 0; r.games += s.games || 0; r.visits += s.visits || 0;
+        Object.keys(s.modes || {}).forEach(mm => { r.modes[mm] = (r.modes[mm] || 0) + s.modes[mm]; });
+      });
+      p.gl = p.gl.concat(u.gl);
+      for (let i = 0; i < 24; i++) { p.hs[i] += u.hs[i]; p.hg[i] += u.hg[i]; }
+      if (u.firstGame) p.firstGame = p.firstGame ? Math.min(p.firstGame, u.firstGame) : u.firstGame;
+      p.lastGame = Math.max(p.lastGame, u.lastGame || 0);
     });
     return Array.from(m.values());
   }
+  const sumModes = (into, from) => { Object.keys(from || {}).forEach(k => { into[k] = (into[k] || 0) + from[k]; }); };
   A('get', '/growth', (req, res) => {
-    const t = now(), today = dayOf(t), d7 = dayOf(t - 6 * 864e5), P = people(), DAY = 864e5;
+    const t = now(), today = dayOf(t), d7 = dayOf(t - 6 * DAY), P = people();
     const days7 = p => Array.from(p.days).filter(x => x >= d7).length;
+    const D30 = []; for (let i = 29; i >= 0; i--) D30.push(dayOf(t - i * DAY));
+    const D7 = D30.slice(-7), inW = new Set(D7);
+
+    /* ---- per person ---- */
     const out = P.map(p => {
       const d7n = days7(p);
       const status = t - p.first < 2 * DAY ? 'new' : (d7n >= 3 ? 'regular' : (t - p.last > 7 * DAY ? 'inactive' : 'casual'));
+      const td = p.dd[today] || { sec: 0, games: 0, visits: 0, modes: {} };
+      const wk = { sec: 0, games: 0, visits: 0, modes: {} };
+      D7.forEach(k => { const r = p.dd[k]; if (!r) return; wk.sec += r.sec; wk.games += r.games; wk.visits += r.visits; sumModes(wk.modes, r.modes); });
+      const daily = {}; D30.forEach(k => { const r = p.dd[k]; if (r && (r.sec || r.games || r.visits)) daily[k] = { s: r.sec, g: r.games, v: r.visits, m: r.modes }; });
       return { id: p.id, uid: p.uid, n: p.n, c: p.c, pl: p.pl, acct: !!p.uid, first: p.first, last: p.last, days: p.days.size, days7: d7n, visits: p.visits, sec: p.sec, appSec: p.appSec,
-        inst: p.inst, instAt: p.instAt, ic: p.ic, games: p.games, modes: p.modes, adC: p.adC, adD: p.adD, logins: p.logins, signup: p.signup, lastLogin: p.lastLogin, devices: p.devices, status };
+        inst: p.inst, instAt: p.instAt, ic: p.ic, games: p.games, modes: p.modes, adC: p.adC, adD: p.adD, logins: p.logins, signup: p.signup, lastLogin: p.lastLogin, devices: p.devices, status,
+        firstGame: p.firstGame, lastGame: p.lastGame,
+        today: { sec: td.sec, games: td.games, visits: td.visits, modes: td.modes },
+        week: { sec: wk.sec, games: wk.games, visits: wk.visits, modes: wk.modes },
+        daily, recent: p.gl.sort((a, b) => b.t - a.t).slice(0, 12) };
     });
     const sum = f => out.reduce((a, x) => a + f(x), 0), cnt = f => out.filter(f).length;
     const dmap = new Map(P.map(p => [p.id, p.days]));
     const coh = n => { const el = out.filter(p => t - p.first >= n * DAY), want = p => dayOf(p.first + n * DAY); return { n: el.length, back: el.filter(p => Array.from(dmap.get(p.id)).some(x => x >= want(p))).length }; };
-    const modes = {}; out.forEach(p => Object.keys(p.modes).forEach(k => { modes[k] = (modes[k] || 0) + p.modes[k]; }));
-    const newByDay = {}; out.forEach(p => { const k = dayOf(p.first); newByDay[k] = (newByDay[k] || 0) + 1; });
-    const series = []; for (let i = 13; i >= 0; i--) { const k = dayOf(t - i * DAY); let act = 0; dmap.forEach(ds => { if (ds.has(k)) act++; }); series.push({ d: k, n: newByDay[k] || 0, a: act }); }
+    const modes = {}; out.forEach(p => sumModes(modes, p.modes));
+
+    /* ---- one row per day (last 30 days) ---- */
+    const rows = D30.map(k => ({ d: k, n: 0, a: 0, pl: 0, g: 0, i: 0, s: 0, m: {} })), rm = {}; rows.forEach(r => { rm[r.d] = r; });
+    P.forEach(p => {
+      const f = rm[dayOf(p.first)]; if (f) f.n++;
+      if (p.inst && p.instAt && rm[dayOf(p.instAt)]) rm[dayOf(p.instAt)].i++;
+      p.days.forEach(k => { if (rm[k]) rm[k].a++; });
+      Object.keys(p.dd).forEach(k => {
+        const r = rm[k]; if (!r) return; const s = p.dd[k];
+        r.s += s.sec; r.g += s.games; if (s.games > 0) r.pl++; sumModes(r.m, s.modes);
+      });
+    });
+
+    /* ---- the three periods: today / last 7 days / all time ---- */
+    function period(from, to) {            // from..to = local date strings, inclusive; from '' = all time
+      const inR = k => (!from || k >= from) && k <= to;
+      const o = { from: from, to: to, active: 0, newUsers: 0, installs: 0, players: 0, games: 0, sec: 0, visits: 0, signups: 0, modes: {}, modePlayers: {}, guests: 0, accounts: 0 };
+      P.forEach(p => {
+        const dk = Array.from(p.days).filter(inR);
+        const isActive = dk.length > 0;
+        if (isActive) { o.active++; if (p.uid) o.accounts++; else o.guests++; }
+        if (inR(dayOf(p.first))) o.newUsers++;
+        if (p.inst && p.instAt && inR(dayOf(p.instAt))) o.installs++;
+        if (p.signup && inR(dayOf(p.signup))) o.signups++;
+        let g = 0; const pm = {};
+        Object.keys(p.dd).forEach(k => { if (!inR(k)) return; const s = p.dd[k]; o.sec += s.sec; o.visits += s.visits; g += s.games; sumModes(pm, s.modes); });
+        if (!from) { g = p.games; Object.keys(p.modes).forEach(k => { pm[k] = p.modes[k]; }); }
+        if (g > 0) { o.players++; o.games += g; sumModes(o.modes, pm); Object.keys(pm).forEach(k => { if (pm[k] > 0) o.modePlayers[k] = (o.modePlayers[k] || 0) + 1; }); }
+      });
+      if (!from) { o.sec = sum(x => x.sec); o.visits = sum(x => x.visits); }
+      return o;
+    }
+    const range = { tz: 'UTC' + (TZ_H >= 0 ? '+' : '') + TZ_H, today: today, trackingSince: P.length ? Math.min.apply(null, P.map(p => p.first)) : t, firstGameAt: P.reduce((a, p) => p.firstGame && (!a || p.firstGame < a) ? p.firstGame : a, 0),
+      day: period(today, today), week: period(d7, today), all: period('', today) };
+
+    /* ---- busiest hours (all time, local time) ---- */
+    const hours = []; for (let h = 0; h < 24; h++) hours.push({ h, g: P.reduce((a, p) => a + p.hg[h], 0), s: P.reduce((a, p) => a + p.hs[h], 0) });
+
     out.sort((a, b) => b.last - a.last);
-    res.json({ ok: true, now: t, store: SBS.ok ? 'supabase' : 'file (temporary)',
+    res.json({ ok: true, now: t, off: TZ_H, store: SBS.ok ? 'supabase' : 'file (temporary)', permanent: !!SBS.ok,
       tot: { people: out.length, accounts: cnt(x => x.acct), guests: cnt(x => !x.acct), installed: cnt(x => x.inst), appUsers: cnt(x => x.appSec > 0), dau: cnt(x => dayOf(x.last) === today), wau: cnt(x => t - x.last <= 7 * DAY),
         regular: cnt(x => x.status === 'regular'), installClicks: sum(x => x.ic), adClicks: sum(x => x.adC), adDone: sum(x => x.adD), logins: sum(x => x.logins), signups: cnt(x => x.signup), games: sum(x => x.games), sec: sum(x => x.sec), appSec: sum(x => x.appSec),
         d1: coh(1), d7: coh(7) },
-      modes, series, users: out.slice(0, 500) });
+      range, daily: rows, hours, modes, series: rows.slice(-14).map(r => ({ d: r.d, n: r.n, a: r.a })), users: out.slice(0, 1000) });
   });
 
   /* ---------- admin: rooms ---------- */
