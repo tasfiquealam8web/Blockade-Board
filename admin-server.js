@@ -20,7 +20,10 @@
      - loadU() now reads bb_users in pages of 1000 (Supabase returns max 1000 rows per request).
      - saveU() never runs until the load finished successfully (so stored history can never be
        overwritten by a half-empty in-memory copy). A failed load retries every 15 s.
-     - On SIGTERM the server waits for a running save, then flushes everything that is still dirty.        */
+     - On SIGTERM the server waits for a running save, then flushes everything that is still dirty.
+     - NEW: Suggestions & Reports.  POST /api/feedback (public)  ->  Dev Panel > Suggestions & Reports.
+            GET /api/admin/feedback, POST /api/admin/feedback/status (new | seen | fixed).
+            Stored permanently in Supabase table public.bb_feedback (run feedback.sql), else DATA_DIR/feedback.json. */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -50,7 +53,7 @@ module.exports = function initAdmin(ctx) {
   }
   const sumB = () => { const s = Math.floor(now() / 1000); let req = 0, err = 0; B.forEach(b => { if (s - b.s < 60) { req += b.req; err += b.err; } }); return { req, err }; };
   app.use((req, res, next) => { res.on('finish', () => bump(res.statusCode >= 500)); next(); });
-  app.use(express.text({ type: 'text/plain', limit: '4kb' }));
+  app.use(express.text({ type: 'text/plain', limit: '16kb' }));   /* 16kb: feedback messages in Bangla etc. + login token can exceed 4kb */
 
   /* ---------- helpers ---------- */
   const ipOf = req => String(req.ip || req.socket.remoteAddress || '');
@@ -503,6 +506,83 @@ module.exports = function initAdmin(ctx) {
         regular: cnt(x => x.status === 'regular'), installClicks: sum(x => x.ic), adClicks: sum(x => x.adC), adDone: sum(x => x.adD), logins: sum(x => x.logins), signups: cnt(x => x.signup), games: sum(x => x.games), sec: sum(x => x.sec), appSec: sum(x => x.appSec),
         d1: coh(1), d7: coh(7) },
       range, daily: rows, hours, modes, series: rows.slice(-14).map(r => ({ d: r.d, n: r.n, a: r.a })), users: out.slice(0, 1000) });
+  });
+
+  /* ---------- Suggestions & Reports (player -> developers) ----------
+     Players send a message from the game (More / Settings / after a match).
+     Every admin sees the same list in Dev Panel > Suggestions & Reports, with who sent it
+     (name, account id, device id), when, and the match it came from. */
+  const FBL = [];                                   // newest first, max 1000
+  const FB_MAX = 1000, FB_FILE = path.join(DATA_DIR, 'feedback.json');
+  const FB_TYPES = ['sg', 'bg', 'rp'];
+  let fbLoaded = false;
+  const fbSort = () => { FBL.sort((a, b) => b.at - a.at); if (FBL.length > FB_MAX) FBL.length = FB_MAX; };
+  function fbSave(x) {
+    if (SBS.ok) {
+      Promise.resolve(SBS.rest('POST', 'bb_feedback?on_conflict=id', [{ id: x.id, data: x, created_at: new Date(x.at).toISOString() }], { Prefer: 'resolution=merge-duplicates,return=minimal' }))
+        .then(r => { if (r && r.ok === false) console.warn('[feedback] save failed: HTTP ' + r.status + ' (did you run feedback.sql in Supabase?)'); })
+        .catch(e => console.warn('[feedback] save failed:', e && e.message));
+    } else {
+      try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFile(FB_FILE, JSON.stringify(FBL), () => {}); } catch (e) {}
+    }
+  }
+  async function loadFb() {
+    try {
+      let rows = [];
+      if (SBS.ok) {
+        const r = await SBS.rest('GET', 'bb_feedback?select=data&order=created_at.desc&limit=1000');
+        if (!r || r.ok === false) throw new Error('HTTP ' + (r && r.status));
+        rows = (await r.json()).map(x => x && x.data).filter(Boolean);
+      } else {
+        try { rows = JSON.parse(fs.readFileSync(FB_FILE, 'utf8')); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+      }
+      const have = new Set(FBL.map(x => x.id));
+      rows.forEach(x => { if (x && x.id && !have.has(x.id)) FBL.push(x); });
+      fbSort(); fbLoaded = true;
+      console.log('[feedback] loaded ' + FBL.length + ' messages (' + (SBS.ok ? 'supabase' : 'file - TEMPORARY, set SUPABASE_SERVICE_KEY') + ')');
+    } catch (e) {
+      console.warn('[feedback] load failed, retrying in 15 s:', e && e.message, SBS.ok ? '(did you run feedback.sql in Supabase?)' : '');
+      const t = setTimeout(loadFb, 15000); if (t.unref) t.unref();
+    }
+  }
+  loadFb();
+
+  app.post('/api/feedback', async (req, res) => {
+    if (rate('fb:' + ipOf(req), 6)) return res.status(429).end();
+    let d = req.body;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { d = null; } }
+    if (!d || typeof d !== 'object') return res.status(400).end();
+    const text = clean(d.text, 600), did = clean(d.did, 40);
+    if (!text || text.length < 5 || !did) return res.status(400).end();
+    if (rate('fbd:' + did, 4)) return res.status(429).end();
+    const t = FB_TYPES.includes(d.t) ? d.t : 'sg';
+    const uid = /^[0-9a-f-]{36}$/i.test(String(d.uid || '')) ? String(d.uid) : '';
+    let verified = false;
+    if (uid && d.tok) { try { verified = !!(await verifyUser(uid, String(d.tok))); } catch (e) {} }
+    let ctx = null;
+    if (d.ctx && typeof d.ctx === 'object') {
+      const c = d.ctx;
+      ctx = { res: clean(c.res, 30), mode: clean(c.mode, 12), gm: clean(c.gm, 12), room: clean(c.room, 16), why: clean(c.why, 120),
+        names: Array.isArray(c.names) ? c.names.slice(0, 4).map(n => clean(n, 24)) : [], tn: Math.max(0, Math.min(999, Math.round(+c.tn) || 0)) };
+    }
+    const x = { id: crypto.randomBytes(6).toString('hex'), at: now(), t, text, did, uid: verified ? uid : '', claimedUid: verified ? '' : uid, verified,
+      n: clean(d.n, 24), c: clean(d.c, 2).toLowerCase(), pl: d.pl === 'm' ? 'm' : 'd', ver: clean(d.ver, 10), ip: ipHash(ipOf(req)), ctx, status: 'new', by: '', upd: 0 };
+    FBL.unshift(x); fbSort(); fbSave(x);
+    console.log('[feedback] ' + t + ' from ' + (x.n || '?') + ' (' + (x.uid || did) + ')');
+    res.status(204).end();
+  });
+
+  A('get', '/feedback', (req, res) => {
+    const cnt = {}; FBL.forEach(x => { const k = x.uid || x.claimedUid || x.did; cnt[k] = (cnt[k] || 0) + 1; });
+    res.json({ ok: true, permanent: !!SBS.ok, loaded: fbLoaded, newCount: FBL.filter(x => x.status === 'new').length,
+      list: FBL.slice(0, 500).map(x => Object.assign({}, x, { uid: x.uid || x.claimedUid || '', verified: !!x.verified, cnt: cnt[x.uid || x.claimedUid || x.did] || 1 })) });
+  });
+  A('post', '/feedback/status', (req, res, a) => {
+    const b = req.body || {}, x = FBL.find(y => y.id === clean(b.id, 20));
+    if (!x) return res.status(404).json({ ok: false, error: 'Message not found' });
+    if (!['new', 'seen', 'fixed'].includes(b.status)) return res.status(400).json({ ok: false, error: 'Bad status' });
+    x.status = b.status; x.by = a.email; x.upd = now(); fbSave(x);
+    log(a, 'feedback ' + x.id + ' -> ' + x.status); res.json({ ok: true });
   });
 
   /* ---------- admin: rooms ---------- */
