@@ -6,6 +6,7 @@
 
    Env (Render > Environment):
      SUPABASE_URL, SUPABASE_ANON_KEY    required (same ones server.js already uses)
+     SUPABASE_SERVICE_KEY               required for PERMANENT growth/user stats (table public.bb_users)
      ADMIN_EMAILS                       optional, comma separated. Default = the 3 developer e-mails below.
      ADMIN_USER_IDS                     optional, comma separated Supabase user ids (extra admins)
      DATA_DIR                           optional (bans are saved to DATA_DIR/bans.json; Render's free disk is wiped on restart)
@@ -13,7 +14,13 @@
    Endpoints
      public : GET  /api/health          GET /api/announcements        POST /api/presence (text/plain JSON)
      admin  : GET  /api/admin/health    /rooms    /bans    /live    /announcements
-              POST /api/admin/room/reset  /room/close  /kick  /ban  /unban  /announce  /announce/clear          */
+              POST /api/admin/room/reset  /room/close  /kick  /ban  /unban  /announce  /announce/clear
+
+   CHANGES in this version (growth data safety):
+     - loadU() now reads bb_users in pages of 1000 (Supabase returns max 1000 rows per request).
+     - saveU() never runs until the load finished successfully (so stored history can never be
+       overwritten by a half-empty in-memory copy). A failed load retries every 15 s.
+     - On SIGTERM the server waits for a running save, then flushes everything that is still dirty.        */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -335,21 +342,43 @@ module.exports = function initAdmin(ctx) {
     const cur = U.get(id);
     if (cur) { mergeInto(fixU(cur), old); dirtyU.add(id); } else U.set(id, old);
   }
+
+  /* ---- load (paged) ----
+     Supabase/PostgREST returns at most 1000 rows per request, so everything is read page by page.
+     `loaded` stays false until the whole table was read; saveU() refuses to run before that, so
+     stored history can never be overwritten by a partial in-memory copy. */
+  let loaded = false, loadTimer = null;
   async function loadU() {
+    loadTimer = null;
     try {
       if (SBS.ok) {
-        const rows = await (await SBS.rest('GET', 'bb_users?select=id,data&order=updated_at.desc&limit=20000')).json();
-        rows.forEach(r => { if (r && r.id && r.data) takeRow(r.id, r.data); });
+        const PAGE = 1000;
+        for (let off = 0; ; off += PAGE) {
+          const r = await SBS.rest('GET', 'bb_users?select=id,data&order=id.asc&limit=' + PAGE + '&offset=' + off);
+          if (!r || r.ok === false) throw new Error('HTTP ' + (r && r.status));
+          const rows = await r.json();
+          if (!Array.isArray(rows)) throw new Error('unexpected response');
+          rows.forEach(x => { if (x && x.id && x.data) takeRow(x.id, x.data); });
+          if (rows.length < PAGE) break;
+        }
       } else {
-        const j = JSON.parse(fs.readFileSync(U_FILE, 'utf8'));
-        Object.keys(j).forEach(k => takeRow(k, j[k]));
+        try {
+          const j = JSON.parse(fs.readFileSync(U_FILE, 'utf8'));
+          Object.keys(j).forEach(k => takeRow(k, j[k]));
+        } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }   // no file yet = first run, fine
       }
+      loaded = true;
       console.log('[growth] loaded ' + U.size + ' users (' + (SBS.ok ? 'supabase' : 'file - TEMPORARY, set SUPABASE_SERVICE_KEY') + ')');
-    } catch (e) { console.warn('[growth] load failed:', e && e.message, SBS.ok ? '(did you run growth.sql in Supabase?)' : ''); }
+    } catch (e) {
+      console.warn('[growth] load failed, retrying in 15 s:', e && e.message, SBS.ok ? '(did you run growth.sql in Supabase?)' : '');
+      loadTimer = setTimeout(loadU, 15000);
+      if (loadTimer.unref) loadTimer.unref();
+    }
   }
+
   let saving = false;
   async function saveU() {
-    if (saving || !dirtyU.size) return;
+    if (!loaded || saving || !dirtyU.size) return;     // never save before a successful load
     saving = true;
     try {
       while (dirtyU.size) {
@@ -368,7 +397,13 @@ module.exports = function initAdmin(ctx) {
   }
   loadU();
   setInterval(saveU, 15000).unref();
-  process.on('SIGTERM', async () => { try { await saveU(); } catch (e) {} });
+  /* on shutdown: wait for a running save (max 5 s), then flush whatever is still dirty */
+  process.on('SIGTERM', async () => {
+    try {
+      for (let i = 0; i < 50 && saving; i++) await new Promise(r => setTimeout(r, 100));
+      await saveU();
+    } catch (e) {}
+  });
 
   /* merge device records of the same account into one person */
   function people() {
@@ -463,7 +498,7 @@ module.exports = function initAdmin(ctx) {
     const hours = []; for (let h = 0; h < 24; h++) hours.push({ h, g: P.reduce((a, p) => a + p.hg[h], 0), s: P.reduce((a, p) => a + p.hs[h], 0) });
 
     out.sort((a, b) => b.last - a.last);
-    res.json({ ok: true, now: t, off: TZ_H, store: SBS.ok ? 'supabase' : 'file (temporary)', permanent: !!SBS.ok,
+    res.json({ ok: true, now: t, off: TZ_H, store: SBS.ok ? 'supabase' : 'file (temporary)', permanent: !!SBS.ok, loaded,
       tot: { people: out.length, accounts: cnt(x => x.acct), guests: cnt(x => !x.acct), installed: cnt(x => x.inst), appUsers: cnt(x => x.appSec > 0), dau: cnt(x => dayOf(x.last) === today), wau: cnt(x => t - x.last <= 7 * DAY),
         regular: cnt(x => x.status === 'regular'), installClicks: sum(x => x.ic), adClicks: sum(x => x.adC), adDone: sum(x => x.adD), logins: sum(x => x.logins), signups: cnt(x => x.signup), games: sum(x => x.games), sec: sum(x => x.sec), appSec: sum(x => x.appSec),
         d1: coh(1), d7: coh(7) },
